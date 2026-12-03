@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from typing import Optional, Union
 
 import pytest
+from telethon.errors.rpcerrorlist import UsernameInvalidError
 from telethon.tl import functions, types
 from telethon.tl.types import Channel, Chat, User
 
@@ -38,8 +39,9 @@ def _reset_chat_allowlist_global_state(monkeypatch):
 
 
 class FakeDialog:
-    def __init__(self, entity, unread_count=0, archived=False):
+    def __init__(self, entity, unread_count=0, archived=False, name=None):
         self.entity = entity
+        self.name = name if name is not None else getattr(entity, "title", None)
         self.unread_count = unread_count
         self.archived = archived
         self.dialog = SimpleNamespace(
@@ -327,6 +329,109 @@ async def test_validate_id_blocks_batch_from_and_to_chats(monkeypatch):
     res_blocked = await sample_forward(from_chat_id=-100111111111, to_chat_id=-100999999999)
     assert "restricted by privacy policy" in res_blocked
     assert "-100999999999" in res_blocked
+
+
+# Issue #431: a chat named by its dialog title
+DEV_NEWS_ID = -1001234567890
+
+
+def _titled_dialogs(monkeypatch, *dialogs):
+    """Serve ``dialogs`` from the only account; no username resolves."""
+    monkeypatch.setattr(runtime, "clients", {"main": FakeAllowlistClient(dialogs=list(dialogs))})
+
+    async def _connected(client=None):
+        return None
+
+    async def _no_username(identifier, client=None):
+        raise ValueError(f'No user has "{identifier}" as username')
+
+    monkeypatch.setattr(runtime, "ensure_connected", _connected)
+    monkeypatch.setattr(runtime, "resolve_entity", _no_username)
+
+
+@validate_id("chat_id")
+async def _read_chat(chat_id: Union[int, str], account: Optional[str] = None):
+    return f"read:{chat_id}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reference", ["Dev_News", "dev news", "  DEV   News "])
+async def test_validate_id_resolves_an_allowlisted_chat_by_its_title(
+    monkeypatch, tmp_path, reference
+):
+    monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", str(DEV_NEWS_ID))
+    title = "Dev_News" if "_" in reference else "Dev News"
+    _titled_dialogs(monkeypatch, FakeDialog(_typed_channel(1234567890, title, "devnews")))
+
+    assert await _read_chat(chat_id=reference) == f"read:{DEV_NEWS_ID}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reference", ["Dev_News", "  dEV_nEWS  "])
+async def test_validate_id_resolves_a_title_telegram_rejects_as_a_username(
+    monkeypatch, tmp_path, reference
+):
+    # Seen live: Telegram answers USERNAME_INVALID, not USERNAME_NOT_OCCUPIED, for some
+    # handle-like titles, and Telethon turns only the latter into ValueError.
+    monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", str(DEV_NEWS_ID))
+    _titled_dialogs(monkeypatch, FakeDialog(_typed_channel(1234567890, "Dev_News", "devnews")))
+
+    async def _invalid_username(identifier, client=None):
+        raise UsernameInvalidError(functions.contacts.ResolveUsernameRequest(identifier))
+
+    monkeypatch.setattr(runtime, "resolve_entity", _invalid_username)
+
+    assert await _read_chat(chat_id=reference) == f"read:{DEV_NEWS_ID}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reference", ["Dev_News", "Dev News"])
+async def test_validate_id_asks_the_user_when_a_title_is_ambiguous(
+    monkeypatch, tmp_path, reference
+):
+    monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", f"{DEV_NEWS_ID}, -1009876543210")
+    _titled_dialogs(
+        monkeypatch,
+        FakeDialog(_typed_channel(1234567890, reference)),
+        FakeDialog(_typed_channel(9876543210, reference)),
+    )
+
+    payload = json.loads(await _read_chat(chat_id=reference))
+    assert payload["error"] == "unknown_contact"
+    assert payload["reference"] == reference
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reference", ["No_Such_Chat", "Dev_New", "Dev New"])
+async def test_validate_id_asks_the_user_about_an_unidentified_reference(
+    monkeypatch, tmp_path, reference
+):
+    # A near miss is never used, and a chat never identified is not reported as
+    # blocked by the allowlist.
+    monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", str(DEV_NEWS_ID))
+    _titled_dialogs(monkeypatch, FakeDialog(_typed_channel(1234567890, "Dev_News")))
+
+    payload = json.loads(await _read_chat(chat_id=reference))
+    assert payload["error"] == "unknown_contact"
+    assert payload["reference"] == reference
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("title", ["Other_Chat", "Other Chat"])
+async def test_validate_id_denies_a_titled_chat_outside_the_allowlist(
+    monkeypatch, tmp_path, title
+):
+    monkeypatch.setenv("TELEGRAM_ALIASES_FILE", str(tmp_path / "aliases.json"))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", str(DEV_NEWS_ID))
+    _titled_dialogs(monkeypatch, FakeDialog(_typed_channel(5555555555, title)))
+
+    denied = await _read_chat(chat_id=title)
+    assert "restricted by privacy policy" in denied
+    assert "read:" not in denied
 
 
 # ==============================================================================
@@ -808,6 +913,7 @@ async def test_get_folder_hides_unallowed_chats(monkeypatch):
 
     monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "101")
     monkeypatch.setattr(folders, "get_client", lambda account=None: FolderClient())
+    monkeypatch.setattr(folders, "ensure_connected", _connected)
     monkeypatch.setattr(folders, "resolve_entity", fake_resolve)
 
     res = json.loads(await folders.get_folder(folder_id=2, account=None))
@@ -815,3 +921,62 @@ async def test_get_folder_hides_unallowed_chats(monkeypatch):
     assert [c["id"] for c in res["included_chats"]] == [101]
     assert res["pinned_chats"] == []
     assert res["excluded_chats"] == []
+
+
+@pytest.mark.asyncio
+async def test_get_folder_reconnects_disconnected_client(monkeypatch):
+    """Folder retrieval must recover a disconnected Telegram client."""
+    from telethon.tl.types import DialogFilter, TextWithEntities
+
+    folder = DialogFilter(
+        id=2,
+        title=TextWithEntities(text="Test", entities=[]),
+        pinned_peers=[],
+        include_peers=[],
+        exclude_peers=[],
+    )
+
+    class DisconnectedFolderClient:
+        def __init__(self):
+            self.connected = False
+            self.calls = []
+
+        def is_connected(self):
+            return self.connected
+
+        async def disconnect(self):
+            self.calls.append("disconnect")
+            self.connected = False
+
+        async def connect(self):
+            self.calls.append("connect")
+            self.connected = True
+
+        async def is_user_authorized(self):
+            return True
+
+        async def catch_up(self):
+            pass
+
+        async def __call__(self, request):
+            self.calls.append("request")
+
+            if not self.connected:
+                raise ConnectionError("Telegram client disconnected")
+
+            assert isinstance(request, functions.messages.GetDialogFiltersRequest)
+
+            return SimpleNamespace(filters=[folder])
+
+    client = DisconnectedFolderClient()
+
+    monkeypatch.setattr(runtime, "_last_conn_verified", {})
+    monkeypatch.setattr(runtime, "_conn_locks", {})
+    monkeypatch.setattr(runtime, "_last_reconnect_failure", {})
+    monkeypatch.setattr(folders, "get_client", lambda account=None: client)
+
+    result = await folders.get_folder(folder_id=2, account=None)
+
+    assert client.connected, "get_folder must recover disconnected Telegram client"
+    assert client.calls == ["disconnect", "connect", "request"]
+    assert json.loads(result)["id"] == 2

@@ -164,14 +164,18 @@ services:
       # =====================================================================
       # 仅对 Streamable HTTP 传输生效；stdio 模式忽略。不设置任何一项时
       # 保持无鉴权，与旧版本行为一致。
+      # Bearer Token（上游标准变量，要求至少 32 位可打印 ASCII）：
+      # 客户端发送 Authorization: Bearer <token>。
+      # TELEGRAM_MCP_HTTP_TOKEN: "<用 openssl rand -hex 32 生成>"
+      # 旧变量名 MCP_AUTH_TOKEN 仍被识别为别名；两者同时存在时以上面的为准，
+      # 因此老部署不必改 .env。
+      # MCP_AUTH_TOKEN: "<兼容别名，通常留空>"
       # HTTP Basic：账号与密码必须同时设置，只设一半会导致启动失败。
       # MCP_AUTH_USER: "mcp"
       # MCP_AUTH_PASSWORD: "<强密码>"
-      # Bearer Token：客户端发送 Authorization: Bearer <token>。
-      # MCP_AUTH_TOKEN: "<长随机字符串，例如 openssl rand -hex 32>"
-      # 两种可同时设置，任一通过即可。CORS 预检与签名的媒体/上传链接无需
-      # 凭据。通过 HTTPS 反向代理暴露到公网时务必启用，否则凭据与内容都是
-      # 明文。
+      # Bearer 与 Basic 可同时设置，任一通过即可。CORS 预检与签名的媒体/
+      # 上传链接无需凭据。通过 HTTPS 反向代理暴露到公网时务必启用，否则
+      # 凭据与内容都是明文。
 
       # =====================================================================
       # 代理（可选）
@@ -258,6 +262,14 @@ services:
       # SQLite 转写缓存位置。磁盘上是明文的私聊文本，务必放在挂载卷上，
       # 并与其他备份分开。文件权限 600、目录 700。
       # TELEGRAM_TRANSCRIPT_CACHE_DIR: "/app/data/transcripts"
+
+      # =====================================================================
+      # 视频（可选）
+      # =====================================================================
+      # view_video 会把消息中的视频下载到临时目录后抽帧，需要镜像内的
+      # ffmpeg 与 ffprobe（本项目 Dockerfile 已安装）。
+      # 单个视频允许下载的最大体积（MB），超出直接拒绝，避免大文件拖垮容器。
+      # TELEGRAM_VIDEO_MAX_MB: "200"
 
     # 只发布到本机回环地址。要跨机访问，改成 "8765:8765" 并务必先启用
     # 上面的 MCP_AUTH_* 鉴权与 MCP_ALLOWED_HOSTS；更安全的做法是

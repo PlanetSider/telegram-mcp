@@ -43,6 +43,108 @@ def _lock_grace_seconds() -> float:
         return DEFAULT_GRACE_SECONDS
 
 
+_MIN_CATCH_UP_INTERVAL = 30.0
+
+
+def _catch_up_interval() -> float:
+    """Seconds between forced update catch-ups (TELEGRAM_CATCH_UP_INTERVAL); 0 = off.
+
+    Positive values below 30 s are raised to 30 s: each catch-up is one getDifference.
+    """
+    raw = os.getenv("TELEGRAM_CATCH_UP_INTERVAL")
+    if not raw:
+        return 0.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return 0.0
+    return max(value, _MIN_CATCH_UP_INTERVAL) if value > 0 else 0.0
+
+
+async def _periodic_catch_up(interval: float) -> None:
+    """Ask Telegram for missed updates every `interval` seconds.
+
+    Telethon only fetches a difference by itself after 15 minutes without updates, and
+    its automatic reconnect does not catch up. On a flaky network this bounds how late
+    an update can reach the event handlers. When nothing was missed, the request returns
+    an empty difference.
+    """
+    while True:
+        await asyncio.sleep(interval)
+        for label, cl in list(clients.items()):
+            if not cl.is_connected():
+                continue
+            try:
+                await cl.catch_up()
+            except Exception as exc:
+                print(f"Update catch-up failed for '{label}': {exc}", file=sys.stderr)
+
+
+_MIN_CONNECTION_CHECK_INTERVAL = 30.0
+_CONNECTION_CHECK_TIMEOUT = 60.0
+_MAX_CONNECTION_RETRY_INTERVAL = 300.0
+
+
+def _connection_check_interval() -> float:
+    """Optional proactive connection verification; zero disables it."""
+    import math
+
+    raw = os.getenv("TELEGRAM_CONNECTION_CHECK_INTERVAL", "")
+    try:
+        value = float(raw)
+    except ValueError:
+        return 0.0
+
+    if not math.isfinite(value) or value <= 0:
+        return 0.0
+
+    return max(value, _MIN_CONNECTION_CHECK_INTERVAL)
+
+
+async def _periodic_connection_check(label: str, cl: TelegramClient, interval: float) -> None:
+    """Keep an existing Telegram client healthy without incoming tool calls."""
+    delay = interval
+    failed = False
+    maximum_delay = max(interval, _MAX_CONNECTION_RETRY_INTERVAL)
+
+    while True:
+        await asyncio.sleep(delay)
+
+        try:
+            await asyncio.wait_for(
+                ensure_connected(cl),
+                timeout=_CONNECTION_CHECK_TIMEOUT,
+            )
+        except asyncio.CancelledError:
+            raise
+        except _runtime.TelegramSessionUnusableError:
+            print(
+                f"Telegram session for '{label}' requires manual "
+                "re-authorization. Proactive connection checks stopped "
+                "for this account.",
+                file=sys.stderr,
+            )
+            return
+        except Exception as exc:
+            if not failed:
+                print(
+                    f"Telegram connection check failed for '{label}': " f"{type(exc).__name__}",
+                    file=sys.stderr,
+                )
+
+            failed = True
+            delay = min(delay * 2, maximum_delay)
+        else:
+            if failed:
+                print(
+                    f"Telegram connection recovered for '{label}'",
+                    file=sys.stderr,
+                )
+
+            failed = False
+            delay = interval
+
+
 _SESSION_LOCK_MODES = ("exclusive", "shared")
 
 
@@ -242,6 +344,8 @@ async def _serve(transport: str) -> None:
 
 
 async def _main() -> None:
+    connection_tasks: list[asyncio.Task] = []
+
     try:
         labels = ", ".join(clients.keys())
         print(f"Starting {len(clients)} Telegram client(s) ({labels})...", file=sys.stderr)
@@ -276,6 +380,10 @@ async def _main() -> None:
 
         asyncio.create_task(_warm_caches())
 
+        catch_up_interval = _catch_up_interval()
+        if catch_up_interval:
+            asyncio.create_task(_periodic_catch_up(catch_up_interval))
+
         transport = os.getenv("MCP_TRANSPORT", "stdio").lower()
 
         # Validate transport mode
@@ -303,6 +411,19 @@ async def _main() -> None:
                 file=sys.stderr,
             )
 
+        connection_interval = _connection_check_interval()
+
+        if connection_interval:
+            print(
+                f"Proactive Telegram connection checks enabled " f"({connection_interval:g}s)",
+                file=sys.stderr,
+            )
+
+            for label, cl in list(clients.items()):
+                connection_tasks.append(
+                    asyncio.create_task(_periodic_connection_check(label, cl, connection_interval))
+                )
+
         await _serve(transport)
     except Exception as e:
         print(f"Error starting client: {e}", file=sys.stderr)
@@ -325,6 +446,12 @@ async def _main() -> None:
             )
         sys.exit(1)
     finally:
+        for task in connection_tasks:
+            task.cancel()
+
+        if connection_tasks:
+            await asyncio.gather(*connection_tasks, return_exceptions=True)
+
         try:
             await asyncio.gather(
                 *(cl.disconnect() for cl in clients.values()), return_exceptions=True

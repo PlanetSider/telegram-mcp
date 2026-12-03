@@ -11,6 +11,7 @@ import pytest
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.exceptions import McpError
 from mcp.types import ErrorData, ToolAnnotations
+from telethon.sessions import MemorySession, SQLiteSession
 from telethon.tl.types import Channel, Chat, PeerUser, User
 
 import main
@@ -822,6 +823,9 @@ class _ConnectivityClient:
         self.calls.append("start")
         self.authorized = True
 
+    async def catch_up(self):
+        self.calls.append("catch_up")
+
     async def __call__(self, _request):
         self.calls.append("ping")
         if self.ping_error:
@@ -836,7 +840,13 @@ async def test_ensure_connected_reconnects_disconnected_client(monkeypatch):
 
     await runtime.ensure_connected(client)
 
-    assert client.calls == ["is_connected", "disconnect", "connect", "is_user_authorized"]
+    assert client.calls == [
+        "is_connected",
+        "disconnect",
+        "connect",
+        "is_user_authorized",
+        "catch_up",
+    ]
     assert runtime._last_conn_verified[id(client)] > 0
 
 
@@ -850,6 +860,7 @@ async def test_force_reconnect_never_starts_interactive_login(monkeypatch):
 
     assert "session_string_generator.py" in str(excinfo.value)
     assert "start" not in client.calls
+    assert "catch_up" not in client.calls
     # The unauthorized connection is dropped so the next tool call reconnects
     # and reports the same error instead of reusing a half-open session.
     assert client.calls == ["disconnect", "connect", "is_user_authorized", "disconnect"]
@@ -875,7 +886,7 @@ async def test_ensure_connected_pings_and_reconnects_on_failed_ping(monkeypatch)
     await runtime.ensure_connected(client)
 
     assert "ping" in client.calls
-    assert client.calls[-3:] == ["disconnect", "connect", "is_user_authorized"]
+    assert client.calls[-4:] == ["disconnect", "connect", "is_user_authorized", "catch_up"]
 
 
 @pytest.mark.asyncio
@@ -956,6 +967,8 @@ async def test_force_reconnect_times_out_instead_of_hanging(monkeypatch):
 
     with pytest.raises(RuntimeError, match="timed out"):
         await runtime._force_reconnect(client)
+
+    assert "catch_up" not in client.calls
 
 
 @pytest.mark.asyncio
@@ -1817,6 +1830,27 @@ def test_resolve_session_path_special_cases():
     assert runtime._resolve_session_path(":memory:") == ":memory:"
     abs_path = os.path.abspath("some/path/my_session.session")
     assert runtime._resolve_session_path(abs_path) == abs_path
+
+
+def test_build_client_keeps_memory_session_in_memory(tmp_path, monkeypatch):
+    """':memory:' must not turn into a ':memory:.session' file; Windows cannot create one."""
+    monkeypatch.chdir(tmp_path)
+
+    client = runtime._build_client(":memory:", "default")
+
+    assert type(client.session) is MemorySession
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_build_client_named_session_is_still_a_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    client = runtime._build_client("named", "default")
+    try:
+        assert type(client.session) is SQLiteSession
+        assert client.session.filename.endswith("named.session")
+    finally:
+        client.session.close()
 
 
 def test_resolve_session_path_resolves_existing_in_project_root(tmp_path, monkeypatch):
