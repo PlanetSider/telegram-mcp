@@ -988,29 +988,33 @@ interface.
 
 Two Compose files are bundled. `docker-compose-CN.yml` is the fork's
 Chinese-commented variant: it pins the prebuilt GHCR image, so a plain `up -d`
-pulls it instead of building:
+pulls it instead of building, and it inlines the entire environment — every
+`TELEGRAM_*` and `MCP_*` setting from `.env.example` — in its `environment:`
+block, so **no `.env` file is needed**:
 
 ```bash
 docker compose -f docker-compose-CN.yml up -d
 ```
 
-The CN file has no `build:` section, so Compose pulls the image instead of
-building it; `docker compose -f docker-compose-CN.yml pull` refreshes the
-`latest` tag. `docker-compose.yml` is kept byte-identical to upstream and
+Edit the values directly in that file. `restart` does not re-read the
+environment, so re-run `up -d --force-recreate` after a change. Because there
+is no `build:` section, Compose pulls the image instead of building it;
+`docker compose -f docker-compose-CN.yml pull` refreshes the `latest` tag.
+`docker-compose.yml` is kept byte-identical to upstream: it reads `.env` and
 builds from the local source:
 
 ```bash
 docker compose up --build -d
 ```
 
-It also mounts `./transcript_cache` into the container at
-`/app/data/transcripts` so the voice-transcription SQLite cache (see
-[Voice transcription](#voice-transcription)) survives a rebuild instead of
-living in the container's writable layer. Create it once, owned by the
-container's `appuser` (uid 1000), before starting:
+The CN file also mounts `./sessions` at `/app/data/sessions` for the file-based
+session and `./transcript_cache` at `/app/data/transcripts` so the
+voice-transcription SQLite cache (see [Voice transcription](#voice-transcription))
+survives a rebuild instead of living in the container's writable layer. Create
+both once, owned by the container's `appuser` (uid 1000), before starting:
 
 ```bash
-mkdir -p ./transcript_cache && chown 1000:1000 ./transcript_cache
+mkdir -p ./sessions ./transcript_cache && chown 1000:1000 ./sessions ./transcript_cache
 ```
 
 ### One container per client (stdio)
@@ -1053,10 +1057,12 @@ Then start **Docker Build & Publish** from the Actions tab (or push any commit):
 a push made with the default `GITHUB_TOKEN` does not trigger other workflows, so
 `latest` only moves when a build actually runs.
 
-Fork-only files stay out of upstream's way: `docker-compose-CN.yml` and
-`.env.example.CN` carry Chinese comments (the CN compose file also pins the
-image), while `docker-compose.yml` and `.env.example` are kept byte-identical to
-upstream so a merge never touches them.
+Fork-only files stay out of upstream's way: `docker-compose-CN.yml` carries
+Chinese comments and inlines the complete environment (it pins the image and
+needs no `.env`), while `docker-compose.yml` and `.env.example` are kept
+byte-identical to upstream so a merge never touches them. `.env.example.CN`
+remains as a line-by-line reference for the variable list, but the CN Compose
+file is the authoritative copy — edit the values there.
 
 Only `main` is tracked this way; upstream release tags are not mirrored.
 
