@@ -5,12 +5,9 @@ import sys
 import json
 import time
 import asyncio
-import sqlite3
 import logging
-import mimetypes
 import unicodedata
 import inspect
-from contextvars import ContextVar
 
 # Ensure sys.stderr is reconfigured for UTF-8 on Windows where possible
 if hasattr(sys.stderr, "reconfigure"):
@@ -21,7 +18,8 @@ if hasattr(sys.stderr, "reconfigure"):
 from contextlib import contextmanager
 from contextvars import ContextVar
 from difflib import SequenceMatcher
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+from datetime import timedelta  # noqa: F401 - re-exported for tool modules
 from enum import Enum
 from typing import List, Dict, NamedTuple, Optional, Union, Any, Iterable, get_args
 from pathlib import Path
@@ -29,11 +27,13 @@ from urllib.parse import unquote, urlparse
 
 # Third-party libraries
 from dotenv import find_dotenv, load_dotenv
-from mcp.server.fastmcp import FastMCP, Context, Image
+from mcp.server.fastmcp import FastMCP, Context
+from mcp.server.fastmcp import Image  # noqa: F401 - re-exported for media tools
 from mcp.server.fastmcp.exceptions import ToolError
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-from mcp.types import Annotations, ImageContent, TextContent, ToolAnnotations
+from mcp.types import Annotations, ImageContent, TextContent
+from mcp.types import ToolAnnotations  # noqa: F401 - used by tool decorators
 from mcp.shared.exceptions import McpError
 from pythonjsonlogger.json import JsonFormatter
 from telethon import TelegramClient, functions, types, utils
@@ -46,6 +46,8 @@ from telethon.tl.types import (
     ChatForbidden,
     Channel,
     ChannelForbidden,
+)
+from telethon.tl.types import (  # noqa: F401 - shared types exported to tool modules
     ChatAdminRights,
     ChatBannedRights,
     ChannelParticipantsKicked,
@@ -75,13 +77,26 @@ from telegram_mcp.floodgate import (
     FloodCircuitBreaker,
     RateLimitSpec,
     TelegramOperationSuspendedError,
+    TelegramRateLimitedError,
     TelegramRateLimitGate,
 )
-from telegram_mcp.singleton import try_lock_exclusive
+from telegram_mcp.singleton import (
+    SESSION_LOCK_ROOT,
+    LockBusyError,
+    acquire_lock_file,
+)
 
-from functools import wraps
+from functools import lru_cache, wraps
 import telethon.errors.rpcerrorlist
-from sanitize import sanitize_user_content, sanitize_name, sanitize_dict, format_tool_result
+from sanitize import (
+    MESSAGE_BODY_MAX_LENGTH,
+    sanitize_user_content,
+    sanitize_name,
+)
+from sanitize import (  # noqa: F401 - shared helpers exported to tool modules
+    sanitize_dict,
+    format_tool_result,
+)
 from telegram_mcp.client_identity import client_identity_kwargs
 
 
@@ -274,7 +289,7 @@ def _install_annotation_hook() -> None:
 _install_annotation_hook()
 
 
-_EXPOSED_TOOLS_MODES = {"all", "read-only"}
+_EXPOSED_TOOLS_MODES = {"all", "none", "read-only"}
 _EXPOSED_TOOLS_ALLOW_SEPARATOR = "+"
 _EXPOSED_TOOLS_EXCLUDE_SEPARATOR = "-"
 _EXPOSED_TOOLS_HYPHEN_HINT = (
@@ -351,22 +366,28 @@ def _parse_exposed_tools_mode(value: Optional[str] = None) -> _ExposedToolsMode:
 
     ``read-only`` keeps only tools annotated with ``readOnlyHint=True``.
     ``read-only+send_message,reply_to_message`` keeps those plus the named
-    write tools. A trailing ``-tool,tool`` list hides named tools from either
-    base, e.g. ``all-delete_chat_history``. The default is ``all`` for
-    backward compatibility. Tool names are checked against the registry
-    later, in ``_apply_exposed_tools_mode``.
+    write tools. ``none+search_public_chats,save_draft`` exposes only the
+    named tools (an explicit allowlist with an empty base). A trailing
+    ``-tool,tool`` list hides named tools from ``all`` or ``read-only``, e.g.
+    ``all-delete_chat_history``. The default is ``all`` for backward
+    compatibility. Tool names are checked against the registry later, in
+    ``_apply_exposed_tools_mode``.
     """
     raw_value = os.getenv("TELEGRAM_EXPOSED_TOOLS", "all") if value is None else value
     base_mode, allowlist, exclusions = _split_exposed_tools_value(raw_value.strip().lower())
     invalid = f"Invalid TELEGRAM_EXPOSED_TOOLS '{raw_value}'."
     if base_mode is None:
-        accepted = ", ".join(sorted(_EXPOSED_TOOLS_MODES))
-        raise SystemExit(f"{invalid} Expected one of: {accepted}.")
-    if allowlist is not None and base_mode != "read-only":
+        raise SystemExit(f"{invalid} Expected one of: all, read-only, none+tool,tool.")
+    if allowlist is not None and base_mode not in ("read-only", "none"):
         raise SystemExit(
             f"{invalid} The "
             f"'{_EXPOSED_TOOLS_ALLOW_SEPARATOR}tool,tool' allowlist is only valid "
-            "with read-only."
+            "with read-only or none."
+        )
+    if base_mode == "none" and allowlist is None:
+        raise SystemExit(
+            f"{invalid} 'none' requires a "
+            f"'{_EXPOSED_TOOLS_ALLOW_SEPARATOR}tool,tool' allowlist."
         )
     if allowlist is not None and not allowlist:
         raise SystemExit(
@@ -374,6 +395,12 @@ def _parse_exposed_tools_mode(value: Optional[str] = None) -> _ExposedToolsMode:
             f"'{_EXPOSED_TOOLS_ALLOW_SEPARATOR}' allowlist must name at least one tool."
         )
     if exclusions is not None:
+        if base_mode == "none":
+            hint = _EXPOSED_TOOLS_HYPHEN_HINT if allowlist else ""
+            raise SystemExit(
+                f"{invalid} The '{_EXPOSED_TOOLS_EXCLUDE_SEPARATOR}' exclusion list "
+                f"cannot be used with none.{hint}"
+            )
         _validate_exposed_tools_exclusions(invalid, allowlist or [], exclusions)
     return _ExposedToolsMode(base_mode, allowlist or [], exclusions or [])
 
@@ -438,6 +465,8 @@ def _apply_exposed_tools_mode(
     def base_exposes(tool) -> bool:
         if selected.base == "all" or tool.name in allowed:
             return True
+        if selected.base == "none":
+            return False
         return bool(getattr(getattr(tool, "annotations", None), "readOnlyHint", False))
 
     already_hidden = sorted(
@@ -782,26 +811,15 @@ def _parse_session_pool() -> List[str]:
 
 def _acquire_session(pool: List[str]) -> str:
     """Claim the first free session in the pool via an advisory file lock."""
-    lock_dir = os.path.join(tempfile.gettempdir(), "telegram-mcp-session-locks")
-    try:
-        os.makedirs(lock_dir, exist_ok=True)
-    except OSError:
-        lock_dir = tempfile.gettempdir()
+    lock_dir = SESSION_LOCK_ROOT / "session-locks"
+    lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     for idx, session in enumerate(pool):
-        digest = hashlib.sha1(session.encode("utf-8")).hexdigest()[:16]
-        lock_path = os.path.join(lock_dir, f"session-{digest}.lock")
+        # Preserve lock names across versions. This digest only identifies a local file.
+        digest = hashlib.sha1(session.encode("utf-8"), usedforsecurity=False).hexdigest()[:16]
+        filename = f"session-{digest}.lock"
         try:
-            # "a+", not "w": on Windows the lock covers the first byte, and
-            # truncating a file another live client holds is refused.
-            fh = open(lock_path, "a+")
-        except OSError:
-            continue
-        if not try_lock_exclusive(fh):
-            # Locked by another live client — try the next session.
-            try:
-                fh.close()
-            except Exception:
-                pass
+            fh = acquire_lock_file(lock_dir / filename)
+        except LockBusyError:
             continue
         _SESSION_LOCKS.append(fh)
         try:
@@ -963,7 +981,15 @@ def _floodgate():
         # bucket at the calibrated 20/60s (auth.resolveUsername escalates to
         # 15-18h bans; see telegram_mcp/floodgate/rate_limiter.py).
         _floodgate_gate = TelegramRateLimitGate(
-            category_limits={"resolve_guard": RateLimitSpec(max_calls=20, window_sec=60.0)}
+            category_limits={
+                "resolve_guard": RateLimitSpec(
+                    max_calls=20,
+                    window_sec=60.0,
+                    sustained_max_calls=60,
+                    sustained_window_sec=3600.0,
+                )
+            },
+            flood_backoff=True,
         )
         _floodgate_breaker = FloodCircuitBreaker()
     return _floodgate_gate, _floodgate_breaker
@@ -997,6 +1023,23 @@ def _floodgate_defer(tool_name: str, account: Optional[str]) -> Optional[tuple[f
         return None
 
 
+def try_floodgate_budget_admission(account: Optional[str], category: str) -> Optional[float]:
+    """Reserve one local RPC budget slot without repeating breaker admission.
+
+    Multi-RPC tools use this immediately before each underlying request; the
+    outer tool wrapper remains responsible for the logical call's breaker and
+    settlement lifecycle. Like ordinary floodgate checks, failures fail open.
+    """
+    if not _get_floodgate_enabled():
+        return None
+    try:
+        gate, _ = _floodgate()
+        return gate.try_acquire(canonical_account_label(account), category)
+    except Exception:
+        logger.warning("Floodgate RPC budget check failed; letting the request through.")
+        return None
+
+
 def _floodgate_rate_limited_message(tool_name: str, retry_after: float) -> str:
     """Rate-limit string in the exact shape the FloodWait branch of
     log_and_format_error uses — it is the instruction agents already honor."""
@@ -1011,7 +1054,16 @@ def _floodgate_rate_limited_message(tool_name: str, retry_after: float) -> str:
     )
 
 
-def _floodgate_report_flood(tool_name: str, seconds: float) -> None:
+def _record_breaker_flood(breaker: Any, operation: str, label: str, seconds: float) -> None:
+    try:
+        breaker.record_flood(operation, label, retry_after_sec=seconds)
+    except TypeError:
+        breaker.record_flood(operation, label)
+
+
+def _floodgate_report_flood(
+    tool_name: str, seconds: float, *, error: Optional[Exception] = None
+) -> None:
     """Feed a real FloodWaitError into the gate backoff and the breaker."""
     # Flag this completion before any guard: settle must treat the
     # FloodWait-shaped reply as a flood, never as a success.
@@ -1023,8 +1075,14 @@ def _floodgate_report_flood(tool_name: str, seconds: float) -> None:
         return
     try:
         gate, breaker = _floodgate()
-        gate.note_flood(label, seconds)  # inert unless flood_backoff is enabled
-        breaker.record_flood(tool_name, label)
+        gate.note_flood(label, seconds)
+        _record_breaker_flood(breaker, tool_name, label, seconds)
+        req = getattr(error, "request", None) if error is not None else None
+        if (
+            isinstance(req, functions.contacts.ResolveUsernameRequest)
+            and tool_name != "resolve_username"
+        ):
+            _record_breaker_flood(breaker, "resolve_username", label, seconds)
     except Exception:
         pass
 
@@ -1134,6 +1192,8 @@ def with_account(readonly=False, *, returns_chat_data=False):
                             if redaction and redaction[0]:
                                 return "Action response omitted because the chat is blocklisted."
                             return result
+                        except TelegramRateLimitedError as exc:
+                            return log_and_format_error(fn.__name__, exc)
                         finally:
                             _floodgate_settle(fn.__name__, gate_label, result)
 
@@ -1167,6 +1227,9 @@ def with_account(readonly=False, *, returns_chat_data=False):
                             result = None
                             try:
                                 result = await fn(*args, **kw)
+                                failed = False
+                            except TelegramRateLimitedError as exc:
+                                result = log_and_format_error(fn.__name__, exc)
                                 failed = False
                             except ToolError as error:
                                 result = str(error)
@@ -1497,6 +1560,19 @@ def _parse_allowed_chat_ids(
     allowed: set[Union[int, str]] = set()
     for token in tokens:
         if allow_topics:
+            if ":" in token and _TOPIC_ENTRY_RE.fullmatch(token) is None:
+                # A `chat:topic` entry whose topic is 0, negative or malformed falls
+                # through to the username path and matches no chat, so the allowlist
+                # stays enabled and refuses everything. Say so: the logger's level is
+                # ERROR, which is why this is reported at that level and not as a
+                # warning nobody would see. The message stays a constant literal and
+                # never carries the entry: every persistent log line in this package
+                # is privacy-safe (tests/test_error_logging.py).
+                logger.error(
+                    "TELEGRAM_ALLOWED_CHAT_IDS has a chat:topic entry whose topic is "
+                    "not a positive integer; it matches no chat, and while the "
+                    "allowlist is enabled that entry allows nothing"
+                )
             token, _topic = _split_topic_entry(token)
         if _NUMERIC_CHAT_ID_RE.fullmatch(token):
             allowed.add(int(token))
@@ -1508,20 +1584,27 @@ def _parse_allowed_chat_ids(
     return allowed if allowed else None
 
 
-def _load_allowed_chat_ids() -> Optional[set[Union[int, str]]]:
-    """Load ALLOWED_CHAT_IDS from the TELEGRAM_ALLOWED_CHAT_IDS environment variable."""
-    return _parse_allowed_chat_ids(os.getenv("TELEGRAM_ALLOWED_CHAT_IDS"), allow_topics=True)
+@lru_cache(maxsize=1)
+def _cached_env_allowed_chat_ids(raw: Optional[str]) -> Optional[frozenset[Union[int, str]]]:
+    """Reuse parsing and its diagnostics while the environment value stays the same."""
+    parsed = _parse_allowed_chat_ids(raw, allow_topics=True)
+    return frozenset(parsed) if parsed is not None else None
+
+
+def _load_allowed_chat_ids(raw: Optional[str]) -> Optional[set[Union[int, str]]]:
+    parsed = _cached_env_allowed_chat_ids(raw)
+    return set(parsed) if parsed is not None else None
 
 
 # Initial load from environment
-ALLOWED_CHAT_IDS = _load_allowed_chat_ids()
+ALLOWED_CHAT_IDS = _load_allowed_chat_ids(os.getenv("TELEGRAM_ALLOWED_CHAT_IDS"))
 
 
 def get_effective_allowed_chat_ids() -> Optional[set[Union[int, str]]]:
     """Return the currently effective set of allowed chat IDs, or None if allowlist is disabled."""
     env_raw = os.getenv("TELEGRAM_ALLOWED_CHAT_IDS")
     if env_raw is not None:
-        return _parse_allowed_chat_ids(env_raw, allow_topics=True)
+        return _load_allowed_chat_ids(env_raw)
     return ALLOWED_CHAT_IDS
 
 
@@ -1621,6 +1704,21 @@ def get_blocked_chat_ids() -> set[Union[int, str]]:
 
 def is_chat_blocklist_enabled() -> bool:
     return bool(get_blocked_chat_ids())
+
+
+def read_status_policy_error(chat_id: int) -> Optional[str]:
+    raw = os.environ.get("TELEGRAM_READ_STATUS_CHAT_IDS")
+    if raw is None:
+        return None
+    entries = [entry.strip() for entry in raw.split(",")]
+    if not all(re.fullmatch(r"-?[0-9]{1,19}", entry) for entry in entries):
+        return "TELEGRAM_READ_STATUS_CHAT_IDS must contain marked numeric chat IDs."
+    allowed_ids = {int(entry) for entry in entries}
+    if any(not -(2**63) <= peer_id < 2**63 or peer_id == 0 for peer_id in allowed_ids):
+        return "TELEGRAM_READ_STATUS_CHAT_IDS contains an invalid chat ID."
+    if chat_id not in allowed_ids:
+        return "Read status is restricted by TELEGRAM_READ_STATUS_CHAT_IDS."
+    return None
 
 
 def is_chat_blocked(chat_identifier: Any, entity: Any = None) -> bool:
@@ -1766,7 +1864,9 @@ class ErrorCategory(str, Enum):
 class ChatAccessDeniedError(Exception):
     """Exception raised when access to a chat is restricted by privacy policy."""
 
-    pass
+    def __init__(self, message, *, public_message=None):
+        super().__init__(message)
+        self.public_message = public_message
 
 
 def _is_flood_wait(error: Exception) -> bool:
@@ -1827,9 +1927,13 @@ def log_and_format_error(
     # verbatim and never log the user's nickname at ERROR level.
     if isinstance(error, AliasNeedsUser):
         return error.payload
+    if isinstance(error, TelegramRateLimitedError):
+        logger.warning("Floodgate defers internal operation; returning a rate-limit reply.")
+        return _floodgate_rate_limited_message(function_name, error.retry_after_sec)
     if isinstance(error, ChatAccessDeniedError) and not user_message:
         user_message = (
-            "Access to chat is restricted by privacy policy (TELEGRAM_BLOCKED_CHAT_IDS)."
+            error.public_message
+            or "Access to chat is restricted by privacy policy (TELEGRAM_BLOCKED_CHAT_IDS)."
         )
 
     # Generate a consistent error code
@@ -1858,7 +1962,7 @@ def log_and_format_error(
         seconds = getattr(error, "seconds", None) or 0
         # Real Telegram evidence: feed the reactive circuit breaker (and the
         # gate's adaptive backoff, when enabled) before formatting the reply.
-        _floodgate_report_flood(function_name, seconds)
+        _floodgate_report_flood(function_name, seconds, error=error)
         logger.warning("Telegram FloodWait; retry only after the reported delay.")
         if user_message:
             return user_message
@@ -1901,6 +2005,23 @@ def log_and_format_error(
     return f"An error occurred (code: {error_code})."
 
 
+def privacy_refusal(tool_name: str, chat_id, reason: Optional[str]) -> str:
+    """The user-facing refusal for a chat or topic the access policies exclude.
+
+    One place builds it: the caller's reason is shown as is (not a generic
+    error), the refusal is logged under the privacy category, and the chat is
+    named as context. Read and write tools pass the same reason that
+    check_chat_access or topic_outside_message already produced.
+    """
+    return log_and_format_error(
+        tool_name,
+        ChatAccessDeniedError(reason),
+        prefix=ErrorCategory.PRIVACY,
+        user_message=reason,
+        chat_id=chat_id,
+    )
+
+
 def validate_id(*param_names_to_validate, raise_errors=False, topic_aware=False):
     """
     Decorator to validate chat_id and user_id parameters, including lists of IDs.
@@ -1922,7 +2043,8 @@ def validate_id(*param_names_to_validate, raise_errors=False, topic_aware=False)
     def decorator(func):
         @wraps(func)
         async def wrapper(*args, **kwargs):
-            if is_chat_blocklist_enabled() and args:
+            has_chat_policy = is_chat_blocklist_enabled() or is_chat_allowlist_enabled()
+            if has_chat_policy and args:
                 signature = inspect.signature(func)
                 bound = signature.bind_partial(*args, **kwargs)
                 if all(
@@ -2068,7 +2190,7 @@ def validate_id(*param_names_to_validate, raise_errors=False, topic_aware=False)
                                 )
                             )
 
-            if not is_chat_blocklist_enabled():
+            if not has_chat_policy:
                 return await func(*args, **kwargs)
 
             targets = []
@@ -2100,6 +2222,8 @@ def format_entity(entity) -> Dict[str, Any]:
     if hasattr(entity, "title"):
         result["name"] = sanitize_name(entity.title)
         result["type"] = "group" if isinstance(entity, Chat) else "channel"
+        if getattr(entity, "username", None):
+            result["username"] = entity.username
     elif hasattr(entity, "first_name"):
         name_parts = []
         if entity.first_name:
@@ -2339,11 +2463,19 @@ def rich_message_media(msg) -> List[Dict[str, Any]]:
             for item in node:
                 _walk(item)
             return
-        for kind, field, pool in _RICH_MEDIA_KINDS:
-            media_id = getattr(node, field, None)
-            if media_id is not None:
-                out.append({"type": kind, "id": media_id, "media": pools[pool].get(media_id)})
-                break
+        # PageBlockDocument is checked by class: TextCustomEmoji and TextImage also
+        # carry a document_id, and neither is an attachment.
+        if isinstance(node, types.PageBlockDocument):
+            media_id = node.document_id
+            out.append(
+                {"type": "document", "id": media_id, "media": pools["documents"].get(media_id)}
+            )
+        else:
+            for kind, field, pool in _RICH_MEDIA_KINDS:
+                media_id = getattr(node, field, None)
+                if media_id is not None:
+                    out.append({"type": kind, "id": media_id, "media": pools[pool].get(media_id)})
+                    break
         for child in getattr(node, "__dict__", {}).values():
             _walk(child)
 
@@ -2760,45 +2892,101 @@ def alias_failure(original: Any, identifier: Any) -> Optional[AliasNeedsUser]:
     )
 
 
+def _is_username_lookup(identifier: Union[int, str]) -> bool:
+    """True when identifier will trigger a username lookup rather than ID/phone."""
+    if not isinstance(identifier, str):
+        return False
+    if identifier.lower() in ("me", "self") or utils.parse_phone(identifier):
+        return False
+    username, is_invite = utils.parse_username(identifier)
+    return bool(username and not is_invite)
+
+
+async def _get_cached_input_peer(client: Any, identifier: Union[int, str]) -> Any:
+    session = getattr(client, "session", None)
+    get_cached = getattr(session, "get_input_entity", None)
+    if not callable(get_cached):
+        return None
+    try:
+        res = get_cached(identifier)
+        if inspect.isawaitable(res):
+            res = await res
+        return res
+    except ValueError:
+        return None
+
+
+def _check_resolve_floodgate() -> None:
+    if not _get_floodgate_enabled():
+        return
+    label = _CURRENT_ACCOUNT.get()
+    if not label:
+        return
+    gate, breaker = _floodgate()
+    breaker.check("resolve_username", label)
+    wait = gate.try_acquire(label, "resolve_guard")
+    if wait:
+        raise TelegramRateLimitedError(label, "resolve_guard", wait)
+
+
+async def _call_resolver_for_identifier(
+    getter: str, get: Any, client: Any, identifier: Union[int, str]
+) -> Any:
+    is_username = _is_username_lookup(identifier)
+    if getter == "get_entity" and is_username:
+        cached_peer = await _get_cached_input_peer(client, identifier)
+        if cached_peer is not None:
+            try:
+                return await get(cached_peer)
+            except (ValueError, RPCError) as err:
+                if _is_flood_wait(err):
+                    raise
+    if is_username:
+        has_cached = await _get_cached_input_peer(client, identifier) is not None
+        if not has_cached:
+            _check_resolve_floodgate()
+    return await get(identifier)
+
+
+async def _resolve_with_cache_warmup(
+    getter: str, get: Any, client: Any, identifier: Union[int, str]
+) -> Any:
+    """Resolve once, then warm the dialog cache and retry once on a cold lookup.
+
+    StringSession has no persistent entity cache, so a cold lookup raises ValueError;
+    warming via get_dialogs() and retrying fixes it. A connection drop is left to the
+    caller, which reconnects and calls this again.
+    """
+    try:
+        return await _call_resolver_for_identifier(getter, get, client, identifier)
+    except ValueError:
+        try:
+            await client.get_dialogs()
+        except (BotMethodInvalidError, Exception):
+            pass
+        return await _call_resolver_for_identifier(getter, get, client, identifier)
+
+
 async def _resolve_with_retries(
     getter: str, identifier: Union[int, str], client, label: str, try_marked: bool = True
 ):
     """Cache warming, reconnect, and marked-ID fallback shared by both resolvers.
 
-    StringSession has no persistent entity cache, so a cold lookup raises ValueError;
-    warming via get_dialogs() and retrying fixes it. A bare positive ID may also need
-    Telethon's marked chat/channel variants.
+    A bare positive ID may also need Telethon's marked chat/channel variants.
     """
     await ensure_connected(client)
     get = getattr(client, getter)
     last_error = None
     try:
-        try:
-            return await get(identifier)
-        except ValueError as error:
-            last_error = error
-            try:
-                await client.get_dialogs()
-            except (BotMethodInvalidError, Exception):
-                pass
-            try:
-                return await get(identifier)
-            except ValueError as error:
-                last_error = error
+        return await _resolve_with_cache_warmup(getter, get, client, identifier)
     except ConnectionError:
         await ensure_connected(client)
         try:
-            return await get(identifier)
+            return await _resolve_with_cache_warmup(getter, get, client, identifier)
         except ValueError as error:
             last_error = error
-            try:
-                await client.get_dialogs()
-            except (BotMethodInvalidError, Exception):
-                pass
-            try:
-                return await get(identifier)
-            except ValueError as error:
-                last_error = error
+    except ValueError as error:
+        last_error = error
 
     if try_marked:
         for candidate in _marked_id_candidates(identifier):
@@ -2827,19 +3015,48 @@ async def _resolve(getter: str, identifier: Union[int, str], client, label: str)
         # An id that came from a saved alias is exact; guessing marked variants of
         # it could deliver to a completely unrelated chat.
         from_alias = identifier is not original
-        entity = await _resolve_with_retries(
-            getter, identifier, client, label, try_marked=not from_alias
-        )
         targets = _chat_policy_targets.get()
-        if (
-            targets
-            and any(identifier == apply_alias(target) for target in targets)
-            and is_chat_blocked(identifier, entity)
-        ):
+        checked_target = any(identifier == apply_alias(target) for target in targets)
+        allowlist_applies = checked_target and is_chat_allowlist_enabled()
+        entity = await _resolve_with_retries(
+            getter,
+            identifier,
+            client,
+            label,
+            try_marked=not from_alias and not allowlist_applies,
+        )
+        if not checked_target:
+            return entity
+
+        policy_entity = entity
+        try:
+            resolved_id = utils.get_peer_id(entity)
+        except (TypeError, ValueError):
+            resolved_id = get_marked_id(entity)
+
+        # An InputPeer has an ID but carries no username. Resolve the same peer
+        # when a name-based rule is needed, and use only metadata for that ID.
+        named_rules = (get_effective_allowed_chat_ids() or set()) | get_blocked_chat_ids()
+        if getter == "get_input_entity" and any(isinstance(rule, str) for rule in named_rules):
+            policy_entity = await client.get_entity(entity)
+            if get_marked_id(policy_entity) != resolved_id:
+                message = "Telegram returned inconsistent peer identity."
+                raise ChatAccessDeniedError(message, public_message=message)
+
+        if is_chat_blocked(resolved_id, policy_entity) or is_chat_blocked(identifier):
             redaction = _chat_policy_action.get()
             if redaction is None:
-                raise ChatAccessDeniedError(check_chat_access(identifier, entity))
+                raise ChatAccessDeniedError(
+                    check_chat_access(resolved_id, policy_entity) or check_chat_access(identifier)
+                )
             redaction[0] = True
+        if allowlist_applies:
+            if isinstance(identifier, int) and resolved_id != identifier:
+                message = "Resolved Telegram peer does not match the allowed ID."
+                raise ChatAccessDeniedError(message, public_message=message)
+            if not is_chat_allowed(resolved_id, policy_entity):
+                message = "Access to the resolved chat is restricted by TELEGRAM_ALLOWED_CHAT_IDS."
+                raise ChatAccessDeniedError(message, public_message=message)
         return entity
     except (ValueError, *_PEER_ERRORS) as error:
         # An unknown or stale nickname is a question for the user, not a dead end:
@@ -2871,7 +3088,7 @@ def format_message(message) -> Dict[str, Any]:
     result = {
         "id": message.id,
         "date": message.date.isoformat(),
-        "text": sanitize_user_content(message.message),
+        "text": sanitize_user_content(message.message, max_length=MESSAGE_BODY_MAX_LENGTH),
     }
 
     if message.from_id:
@@ -2943,18 +3160,8 @@ def get_sender_info(message) -> str:
 
 def get_engagement_info(message) -> str:
     """Helper function to get engagement metrics (views, forwards, reactions) from a message."""
-    engagement_parts = []
-    views = getattr(message, "views", None)
-    if views is not None:
-        engagement_parts.append(f"views:{views}")
-    forwards = getattr(message, "forwards", None)
-    if forwards is not None:
-        engagement_parts.append(f"forwards:{forwards}")
-    reactions = getattr(message, "reactions", None)
-    if reactions is not None:
-        results = getattr(reactions, "results", None)
-        total_reactions = sum(getattr(r, "count", 0) or 0 for r in results) if results else 0
-        engagement_parts.append(f"reactions:{total_reactions}")
+    metrics = get_engagement_dict(message) or {}
+    engagement_parts = [f"{name}:{value}" for name, value in metrics.items()]
     return f" | {', '.join(engagement_parts)}" if engagement_parts else ""
 
 

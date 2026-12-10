@@ -11,11 +11,7 @@ from starlette.responses import JSONResponse
 
 from telegram_mcp.event_protocol import install_events
 from telegram_mcp.event_webhooks import MessageSubscriptions
-from telegram_mcp.transport.auth import (
-    STATIC_PRINCIPAL,
-    static_auth_configured,
-    with_http_auth,
-)
+from telegram_mcp.transport.auth import with_http_auth
 
 
 def routing_error(request, headers):
@@ -125,12 +121,12 @@ def with_events(app, server):
 
     if events._EVENT_LOG_SIZE == 0:
         return app
-    configured = static_auth_configured()
-    if not configured:
+    owner = getattr(app.state, "telegram_static_principal", None)
+    if owner is None:
         return app
     state = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local" / "state")
     path = state / "telegram-mcp" / "subscriptions.json"
-    subscriptions = MessageSubscriptions(path, {STATIC_PRINCIPAL})
+    subscriptions = MessageSubscriptions(path, {owner})
     app.state.telegram_webhooks = subscriptions
     original_lifespan = app.router.lifespan_context
 

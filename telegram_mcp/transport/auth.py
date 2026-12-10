@@ -35,6 +35,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 logger = logging.getLogger(__name__)
 
+# Kept for callers written before per-credential principals existed.
 STATIC_PRINCIPAL = "telegram-mcp-owner"
 
 AUTH_TOKEN_ENV = "TELEGRAM_MCP_HTTP_TOKEN"
@@ -85,20 +86,25 @@ def _active_basic() -> Optional[tuple[str, str]]:
     return user, password
 
 
+def auth_enabled(environ: Optional[dict[str, str]] = None) -> bool:
+    """Return True when at least one authentication scheme is configured."""
+
+    if environ is not None:
+        return HttpAuthConfig.from_env(environ) is not None
+    token, _ = _active_token()
+    if token is not None:
+        return True
+    try:
+        return _active_basic() is not None
+    except ValueError:
+        # A half-configured pair still means "authentication is intended".
+        return True
+
+
 def static_auth_configured() -> bool:
-    """True when a bearer token is configured.
+    """Backwards-compatible alias for :func:`auth_enabled`."""
 
-    Webhook subscriptions are keyed on ``STATIC_PRINCIPAL`` and therefore only
-    make sense when a bearer token is present.
-    """
-
-    return _active_token()[0] is not None
-
-
-def auth_enabled() -> bool:
-    """True when any HTTP authentication scheme is configured."""
-
-    return _active_token()[0] is not None or _active_basic() is not None
+    return auth_enabled()
 
 
 class StaticTokenVerifier:
@@ -117,22 +123,28 @@ class StaticTokenVerifier:
                 AUTH_TOKEN_ALIAS_ENV,
             )
         self.token = token
+        # Persist only an opaque, purpose-specific identity for this credential.
+        binding = hmac.digest(token.encode(), b"telegram-mcp/webhook-owner/v1", "sha256")
+        self.principal = "telegram-mcp-owner-" + binding.hex()
 
     async def verify_token(self, token: str) -> Optional[AccessToken]:
         if not hmac.compare_digest(token.encode(), self.token.encode()):
             return None
         return AccessToken(
-            token=token, client_id=STATIC_PRINCIPAL, subject=STATIC_PRINCIPAL, scopes=[]
+            token=token, client_id=self.principal, subject=self.principal, scopes=[]
         )
 
 
 def principal(request):
-    user = request.scope.get("user") if request else None
-    if not isinstance(user, AuthenticatedUser) or not getattr(
-        request.app.state, "telegram_static_auth", False
-    ):
+    """Return the authenticated webhook owner for ``request``, if any."""
+
+    if request is None:
         return None
-    return STATIC_PRINCIPAL
+    user = request.scope.get("user")
+    owner = getattr(request.app.state, "telegram_static_principal", None)
+    if not isinstance(user, AuthenticatedUser) or user.access_token.subject != owner:
+        return None
+    return owner
 
 
 def _header_value(headers: Iterable[tuple[bytes, bytes]], name: bytes) -> Optional[bytes]:
@@ -239,6 +251,8 @@ class HttpAuthMiddleware:
     """Reject unauthenticated HTTP requests with 401 and a challenge header.
 
     This is the Basic-only path, where no SDK bearer middleware is installed.
+    A successful request is given the static principal so event webhooks keep
+    working without a bearer token.
     """
 
     def __init__(self, app: ASGIApp, config: HttpAuthConfig):
@@ -280,6 +294,15 @@ class HttpAuthMiddleware:
                     value, self.config.basic_user, self.config.basic_password
                 )
         if authorized:
+            scope = dict(scope)
+            scope["user"] = AuthenticatedUser(
+                AccessToken(
+                    token="basic",
+                    client_id=STATIC_PRINCIPAL,
+                    subject=STATIC_PRINCIPAL,
+                    scopes=[],
+                )
+            )
             await self.app(scope, receive, send)
             return
 
@@ -305,11 +328,11 @@ def wrap_with_auth(app: ASGIApp, environ: Optional[dict[str, str]] = None) -> AS
     return HttpAuthMiddleware(app, config)
 
 
-def with_http_auth(app, server, paths):
+def with_http_auth(app, server=None, paths=None):
     """Install authentication on ``app`` for ``paths``.
 
     Bearer tokens use the MCP SDK middleware so that event webhooks keep the
-    ``STATIC_PRINCIPAL`` identity.  A Basic pair is supported either on its own
+    per-credential principal.  A Basic pair is supported either on its own
     (standalone middleware) or alongside a bearer token (header translation).
     """
 
@@ -325,14 +348,14 @@ def with_http_auth(app, server, paths):
     if getattr(app.state, "telegram_auth_applied", False):
         return app
 
-    if getattr(server, "_token_verifier", None) is not None:
+    if server is not None and getattr(server, "_token_verifier", None) is not None:
         raise ValueError(
             "Configure either static HTTP authentication or SDK authentication, not both"
         )
 
     if token is not None:
         verifier = StaticTokenVerifier(token, strict=strict)
-        app.state.telegram_static_auth = True
+        app.state.telegram_static_principal = verifier.principal
         app.user_middleware.insert(
             0, Middleware(AuthenticationMiddleware, backend=BearerAuthBackend(verifier))
         )
@@ -344,8 +367,8 @@ def with_http_auth(app, server, paths):
                     _BasicToBearerMiddleware, user=user, password=password, token=token
                 ),
             )
-        for route in app.routes:
-            if route.path in paths:
+        for route in getattr(app, "routes", []):
+            if paths is None or route.path in paths:
                 route.app = RequireAuthMiddleware(route.app, required_scopes=[])
         logger.info(
             "HTTP authentication enabled for %s",
@@ -355,6 +378,7 @@ def with_http_auth(app, server, paths):
         return app
 
     user, password = basic
+    app.state.telegram_static_principal = STATIC_PRINCIPAL
     config = HttpAuthConfig(basic_user=user, basic_password=password, bearer_token=None)
     app.user_middleware.insert(0, Middleware(HttpAuthMiddleware, config=config))
     logger.info("HTTP authentication enabled for basic")
